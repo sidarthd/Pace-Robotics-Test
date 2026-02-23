@@ -1,0 +1,173 @@
+import numpy as np, matplotlib.pyplot as plt
+
+np.random.seed(7)
+
+# -------------------------
+# World and robot settings
+# -------------------------
+dt = 0.1
+T = 25.0
+N = int(T/dt)
+
+# "Simulation environment": 10m x 10m room
+walls = [((0,0),(10,0)), ((10,0),(10,10)), ((10,10),(0,10)), ((0,10),(0,0))]
+
+# Landmarks (beacons) that LiDAR can observe as ranges (for EKF update)
+landmarks = np.array([[2.0,2.0],[8.0,1.5],[7.0,8.5],[1.5,8.0],[5.0,5.0]])
+
+def wrap(a):
+    return (a + np.pi) % (2*np.pi) - np.pi
+
+def control(t):
+    v = 0.6 + 0.1*np.sin(0.5*t)
+    w = 0.35*np.sin(0.3*t)
+    return v, w
+
+# -------------------------
+# Simple ray casting for LiDAR
+# -------------------------
+def ray_segment_intersection(p, d, a, b):
+    p = np.asarray(p); d = np.asarray(d); a = np.asarray(a); b = np.asarray(b)
+    s = b - a
+    M = np.column_stack((d, -s))
+    if abs(np.linalg.det(M)) < 1e-9:
+        return None
+    u, v = np.linalg.solve(M, a - p)
+    if u >= 0 and 0 <= v <= 1:
+        return u
+    return None
+
+def simulate_lidar_pointcloud(x, y, th, n_beams=360, max_range=12.0, sigma=0.02,
+                              lidar_offset=(0.0,0.0,0.0)):
+    # LiDAR mounted on base: offset in base frame
+    ox, oy, oth = lidar_offset
+    # LiDAR pose in world
+    lx = x + ox*np.cos(th) - oy*np.sin(th)
+    ly = y + ox*np.sin(th) + oy*np.cos(th)
+    lth = th + oth
+
+    angles = np.linspace(-np.pi, np.pi, n_beams, endpoint=False)
+    ranges = np.full(n_beams, max_range)
+    p = np.array([lx,ly])
+
+    for i, ang in enumerate(angles):
+        a = lth + ang
+        d = np.array([np.cos(a), np.sin(a)])
+        best = max_range
+        for (p1,p2) in walls:
+            u = ray_segment_intersection(p, d, p1, p2)
+            if u is not None and u < best:
+                best = u
+
+        # Gaussian noise on distance returns
+        r = best + np.random.normal(0, sigma)
+        ranges[i] = np.clip(r, 0.05, max_range)
+
+    # points in LiDAR frame
+    pts_L = np.stack([ranges*np.cos(angles), ranges*np.sin(angles)], axis=1)
+    return angles, ranges, pts_L
+
+# -------------------------
+# EKF: x=[x,y,theta]
+# -------------------------
+def f_motion(x, u):
+    px, py, th = x
+    v, w = u
+    px2 = px + v*dt*np.cos(th)
+    py2 = py + v*dt*np.sin(th)
+    th2 = wrap(th + w*dt)
+    return np.array([px2, py2, th2])
+
+def jacobian_F(x, u):
+    _, _, th = x
+    v, _ = u
+    return np.array([[1.0, 0.0, -v*dt*np.sin(th)],
+                     [0.0, 1.0,  v*dt*np.cos(th)],
+                     [0.0, 0.0, 1.0]])
+
+def jacobian_G(x):
+    _, _, th = x
+    return np.array([[dt*np.cos(th), 0.0],
+                     [dt*np.sin(th), 0.0],
+                     [0.0, dt]])
+
+def h_ranges(x, lm):
+    px, py, _ = x
+    dx = lm[:,0] - px
+    dy = lm[:,1] - py
+    return np.sqrt(dx*dx + dy*dy)
+
+def jacobian_H(x, lm):
+    px, py, _ = x
+    dx = px - lm[:,0]
+    dy = py - lm[:,1]
+    r = np.sqrt(dx*dx + dy*dy) + 1e-9
+    H = np.zeros((lm.shape[0], 3))
+    H[:,0] = dx / r
+    H[:,1] = dy / r
+    H[:,2] = 0.0
+    return H
+
+# True state
+x_true = np.array([1.0, 1.0, 0.2])
+
+# Odometry noise (wheel-reported v,w)
+sigma_v = 0.03
+sigma_w = 0.02
+Q_u = np.diag([sigma_v**2, sigma_w**2])
+
+# LiDAR range noise for EKF update
+sigma_r = 0.08  # try 0.02, 0.08, 0.20 and see effect
+R = np.eye(len(landmarks))*(sigma_r**2)
+
+# EKF init
+x_hat = np.array([1.2, 0.8, 0.0])
+P = np.diag([0.25, 0.25, (np.deg2rad(20))**2])
+
+true_traj = np.zeros((N,3))
+est_traj  = np.zeros((N,3))
+
+for i in range(N):
+    t = i*dt
+    v_cmd, w_cmd = control(t)
+
+    # True propagation
+    x_true = f_motion(x_true, (v_cmd, w_cmd))
+
+    # Noisy odometry controls
+    v_odom = v_cmd + np.random.normal(0, sigma_v)
+    w_odom = w_cmd + np.random.normal(0, sigma_w)
+    u_odom = (v_odom, w_odom)
+
+    # ---- EKF Predict ----
+    F = jacobian_F(x_hat, u_odom)
+    G = jacobian_G(x_hat)
+    x_hat = f_motion(x_hat, u_odom)
+    P = F @ P @ F.T + G @ Q_u @ G.T
+
+    # ---- LiDAR Update (ranges to landmarks) ----
+    z = h_ranges(x_true, landmarks) + np.random.normal(0, sigma_r, size=len(landmarks))
+    H = jacobian_H(x_hat, landmarks)
+    z_hat = h_ranges(x_hat, landmarks)
+    y = z - z_hat
+
+    S = H @ P @ H.T + R
+    K = P @ H.T @ np.linalg.inv(S)
+
+    x_hat = x_hat + K @ y
+    x_hat[2] = wrap(x_hat[2])
+    P = (np.eye(3) - K @ H) @ P
+
+    true_traj[i] = x_true
+    est_traj[i]  = x_hat
+
+# Plot
+plt.figure(figsize=(7,6))
+plt.plot(true_traj[:,0], true_traj[:,1], label="True", linewidth=2)
+plt.plot(est_traj[:,0], est_traj[:,1], label="EKF", linewidth=2)
+plt.scatter(landmarks[:,0], landmarks[:,1], marker="x", s=80, label="Landmarks")
+plt.axis("equal"); plt.grid(True, alpha=0.3)
+plt.xlabel("x [m]"); plt.ylabel("y [m]")
+plt.title("EKF pose estimate: odometry + noisy LiDAR ranges")
+plt.legend()
+plt.show()
